@@ -3,11 +3,7 @@
 #define LOG_INFO_ENABLED    1
 #include "uService.h"
 
-#ifdef US_AI_GENERATED
-    #include "us_public_headers.inc"
-#else /* US_AI_GENERATED */
-    #include "us-Template.h"
-#endif /* US_AI_GENERATED */
+#include "us-Sha256.h"
 
 #include "us_Internal.h"
 
@@ -15,17 +11,24 @@
 #define CFG_US_MAX_NUM_OF_SESSION   1       /* Let us allow one session at a time */
 #endif
 
-#ifdef US_AI_GENERATED
-    #include "operation_func.inc"
-#else /* US_AI_GENERATED */
-/* Test Sum function for the template */
-int sum(int a, int b) { return a + b; }
+#define US_INVALID_SENDER_ID    (0xFFu)
 
-#endif /* US_AI_GENERATED */
+typedef struct
+{
+    struct
+    {
+        uint32_t sessionActive  : 1;
+    } flags;
+
+    uint8_t ownerID;
+    sha256_context ctx;
+} usSessionState;
 
 PRIVATE void startService(void);
 PRIVATE void processRequest(uint8_t senderID, usRequestPackage* request);
 PRIVATE void sendError(uint8_t receiverID, uint16_t operation, uint8_t status);
+
+PRIVATE usSessionState session;
 
 int main()
 {
@@ -51,8 +54,7 @@ PRIVATE void startService(void)
 {
     usRequestPackage request;
 
-    uint32_t sequenceNo;
-    (void)sequenceNo;
+    uint32_t sequenceNo; (void)sequenceNo;
     usStatus responseStatus;
     uint8_t senderID = 0xFF;
 
@@ -78,20 +80,6 @@ PRIVATE void startService(void)
                 receivedLen, USERVICE_PACKAGE_HEADER_SIZE);
         }
 
-#if 0
-        if (responseStatus == usStatus_Success && 
-            receivedLen > <PACKAGE_MAX_SIZE>)
-        {
-            responseStatus = usStatus_InvalidParam_SizeExceedAllowed;
-
-            LOG_PRINTF(" > Received Length (%d) exceed than allowed length(%d)",
-                receivedLen, <PACKAGE_MAX_SIZE>);
-
-            /* Let us just get the header, as not need for the payload */
-            receivedLen = USERVICE_PACKAGE_HEADER_SIZE;
-        }
-#endif
-
         /* Get the message */
         (void)Sys_ReceiveMessage(&senderID, (uint8_t*)&request, receivedLen, &sequenceNo);
 
@@ -110,28 +98,84 @@ PRIVATE void startService(void)
 PRIVATE void processRequest(uint8_t senderID, usRequestPackage* request)
 {
     SysStatus retVal = SysStatus_Success;
-    usResponsePackage response;
+    /*
+     * Zero-copy IPC stores a pointer to this buffer until the peer
+     * ReceiveMessage; it must outlive processRequest (and any WaitForEvent
+     * on this thread). Same rule on every PIE architecture.
+     */
+    static usResponsePackage response;
     uint32_t sequenceNo;
+    (void)retVal;
 
     response.header = request->header;
 
     switch (request->header.operation)
     {
-        /*
-         * Request Parser of Each Operation defined in usOperations
-         *  - AI Generated ("us_operation_parser.inc" below)
-         *  - or, Manually Add Cases for each operation below
-         */
-#ifdef US_AI_GENERATED
-        #include "us_operation_parser.inc"
-#else /* US_AI_GENERATED */
-        case usOp_Sum:
-            response.payload.sum.result = sum(request->payload.sum.a, request->payload.sum.b);
+        case usOp_init:
+        {
+            /* Only one session at a time; acquire it for this sender */
+            if (session.flags.sessionActive)
+            {
+                LOG_ERROR("Session already in use by sender %d", session.ownerID);
+                sendError(senderID, request->header.operation, usStatus_NoSessionSlotAvailable);
+                return;
+            }
+
+            sha256_init(&session.ctx);
+            session.flags.sessionActive = 1;
+            session.ownerID = senderID;
+
             response.header.status = usStatus_Success;
-            response.header.length = sizeof(response.payload.sum);
-            retVal = Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
             break;
-#endif /* US_AI_GENERATED */
+        }
+
+        case usOp_add:
+        {
+            if (!session.flags.sessionActive || session.ownerID != senderID)
+            {
+                LOG_ERROR("No active session for sender %d", senderID);
+                sendError(senderID, request->header.operation, usStatus_InvalidSession);
+                return;
+            }
+
+            if (request->payload.add.len > US_SHA256_MAX_CHUNK_BYTES)
+            {
+                LOG_ERROR("Add length %d exceeds allowed %d",
+                    request->payload.add.len, US_SHA256_MAX_CHUNK_BYTES);
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            sha256_hash(&session.ctx, request->payload.add.data, (size_t)request->payload.add.len);
+
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_end:
+        {
+            if (!session.flags.sessionActive || session.ownerID != senderID)
+            {
+                LOG_ERROR("No active session for sender %d", senderID);
+                sendError(senderID, request->header.operation, usStatus_InvalidSession);
+                return;
+            }
+
+            sha256_done(&session.ctx, response.payload.end.digest);
+
+            /* Release the session */
+            session.flags.sessionActive = 0;
+            session.ownerID = US_INVALID_SENDER_ID;
+
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
 
         /* Unrecognised operation */
         default:
@@ -143,13 +187,12 @@ PRIVATE void processRequest(uint8_t senderID, usRequestPackage* request)
 PRIVATE void sendError(uint8_t receiverID, uint16_t operation, uint8_t status)
 {
     uint32_t sequenceNo;
+    static usResponsePackage response;
     (void)sequenceNo;
-    usResponsePackage response =
-    {
-        .header.operation = operation,
-        .header.status = status,
-        .header.length = 0
-    };
+
+    response.header.operation = operation;
+    response.header.status = status;
+    response.header.length = 0;
 
     (void)Sys_SendMessage(receiverID, (uint8_t*)&response, sizeof(response), &sequenceNo);
 }

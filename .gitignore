@@ -56,3 +56,8 @@ dkms.conf
 
 Output/
 *.diff
+
+# Cursor / AI Team files live in MSAITeam packs/public/embedded-microcontainer-ms-sha256/
+.cursor/
+/AGENTS.md
+/MEMORY.md
